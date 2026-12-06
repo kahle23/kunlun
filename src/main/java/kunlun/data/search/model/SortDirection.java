@@ -3,7 +3,7 @@
  * Kunlun is licensed under the "LICENSE" file in the project's root directory.
  */
 
-package kunlun.data.sort;
+package kunlun.data.search.model;
 
 /**
  * 统一的排序方向（存储无关）.
@@ -34,8 +34,7 @@ public enum SortDirection {
     }
 
     /**
-     * 宽松解析排序方向：desc / descending（忽略大小写）解析为倒序，
-     * 其余取值（含空白）按正序处理.
+     * 宽松解析排序方向：desc / descending（忽略大小写）解析为倒序，其余取值（含空白）按正序处理.
      *
      * @param direction 方向字符串（asc / desc / ascending / descending）
      * @return 排序方向
