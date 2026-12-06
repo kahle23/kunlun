@@ -10,13 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * 单行数据的金额多币种换算结果（Java Bean）：行 id + 该行各金额字段的换算结果.
- * <p>挂载到 {@code Page.others} 后序列化形状：
- * <pre>{@code
- * "currencyRows": [
- *   { "rowId": "1", "columns": [ CurrencyColumn, ... ] }
- * ]
- * }</pre>
+ * 单行数据的金额多币种换算结果：行 id + 该行各金额字段的换算结果.
  *
  * @author Kahle
  */

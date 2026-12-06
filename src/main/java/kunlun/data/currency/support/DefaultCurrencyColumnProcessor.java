@@ -21,32 +21,31 @@ import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
  * 金额多币种处理器的默认实现：反射读行数据 + 白名单校验 + 逐行换算（纯计算，不做填充）.
  * <p><b>解析规则（按优先级）</b>：
  * <ul>
- * <li><b>字段白名单</b>：{@code amountField} 须为行类型上真实存在的数值属性
- * （BigDecimal / Number / 数值原生类型），未命中跳过该项并告警——绝不反射任意字段；</li>
- * <li><b>行 id</b>：按入参 {@code rowIdField}（空白按 {@code id}）反射读行 id，
- * 缺失或为空的行跳过并告警；</li>
- * <li><b>基准币种</b>：{@code baseCurrency}（ISO4217）直接值优先；为空时按
- * {@code baseCurrencyField} 反射读行内币种（各行币种不同的列表页用，字段名须为行类型上
- * 真实存在的字符串/枚举属性，未命中跳过该配置并告警）；两者取值皆空白的行该字段跳过并告警——
- * 不默认、不将错就错；</li>
- * <li><b>汇率</b>：手输 exchangeRate（须 &gt; 0）→ 服务端汇率源（{@link #resolveRate}，
- * 默认无数据源、恒返回 null）→ 跳过该币种并告警；
- * 目标币种与基准币种相同时按原值展示（汇率 1，不查汇率源）；</li>
- * <li><b>只做换算</b>：币种名称、符号等展示信息不产出（避免接口返回值膨胀冗余），
- * 需要展示的由调用方按币种服务（{@link kunlun.data.currency.CurrencyUtil}）自行补全；
- * 目标金额只出数值原值（按 amountScale 定标），千分位等格式化交给前端。</li>
+ *   <li><b>字段白名单</b>：{@code amountField} 须为行类型上真实存在的数值属性
+ *       （BigDecimal / Number / 数值原生类型），未命中跳过该项并告警；</li>
+ *   <li><b>行 id</b>：按入参 {@code rowIdField}（空白按 {@code id}）反射读行 id，
+ *       缺失或为空的行跳过并告警；</li>
+ *   <li><b>基准币种</b>：{@code baseCurrency}（ISO4217）直接值优先；为空时按
+ *       {@code baseCurrencyField} 反射读行内币种（字段名须为行类型上真实存在的
+ *       字符串/枚举属性，未命中跳过该配置并告警）；两者取值皆空白的行该字段跳过并告警；</li>
+ *   <li><b>汇率</b>（粒度是货币对，不是目标币种）：目标币种与行基准相同时恒按原值展示
+ *       （汇率 1，不查汇率源，手输也不覆盖）；否则手输 exchangeRate 须与 item 的 baseCurrency
+ *       成对出现且行基准与之相同才采用（同一目标币种可配多项，按币对各定义），未命中手输规则的
+ *       行回落服务端汇率源（{@link #resolveRate}，默认无数据源、恒返回 null）；
+ *       手输无效（缺基准或非正数）告警忽略、按无手输处理，仍取不到汇率则跳过该币种并告警；</li>
+ *   <li><b>只做换算</b>：不产出币种名称、符号等展示信息，目标金额只出数值原值.</li>
  * </ul>
  * <p>换算结果写入配置的克隆（入参对象本身不回写，避免多行共用同一份配置时互相覆盖）；
- * 单项失败只跳过该项，不中断其余行/字段/币种，也不影响调用方本身。
- * <p>需要接入服务端汇率源时继承本类覆写 {@link #resolveRate}，或另行实现
- * {@link CurrencyColumnProcessor} 并注入门面。
+ * 单项失败只跳过该项，不中断其余行/字段/币种.
  *
  * @author Kahle
  */
@@ -117,7 +116,7 @@ public class DefaultCurrencyColumnProcessor implements CurrencyColumnProcessor {
         for (CurrencyColumn config : columns) {
             if (config == null) { continue; }
             String amountField = trimToNull(config.getAmountField());
-            if (amountField == null || CollUtil.isEmpty(config.getTargetAmountItems())) { continue; }
+            if (amountField == null || CollUtil.isEmpty(config.getConvertItems())) { continue; }
             Field reflectField = ReflectUtil.getField(rowType, amountField);
             if (reflectField == null || !NUMERIC_TYPES.contains(reflectField.getType())) {
                 log.warn("CurrencyColumn: '{}' is not a numeric field of {}, skipped", amountField, rowType.getName());
@@ -161,7 +160,7 @@ public class DefaultCurrencyColumnProcessor implements CurrencyColumnProcessor {
     }
 
     /**
-     * 单行单字段换算：克隆配置并回填各目标币种的换算结果.
+     * 单行单字段换算：克隆配置，按目标币种归并后回填换算结果（汇率取值规则见类注释）.
      *
      * @param row 行数据（如结果 DTO）
      * @param config 按列配置（不回写）
@@ -181,44 +180,91 @@ public class DefaultCurrencyColumnProcessor implements CurrencyColumnProcessor {
         CurrencyColumn result = new CurrencyColumn();
         result.setAmountField(config.getAmountField());
         result.setBaseCurrency(baseCurrency);
-        List<CurrencyColumn.TargetAmountItem> items = new ArrayList<CurrencyColumn.TargetAmountItem>();
-        for (CurrencyColumn.TargetAmountItem item : config.getTargetAmountItems()) {
+        Map<String, List<CurrencyColumn.ConvertItem>> itemsByTarget = new LinkedHashMap<String, List<CurrencyColumn.ConvertItem>>();
+        for (CurrencyColumn.ConvertItem item : config.getConvertItems()) {
             if (item == null) { continue; }
             String target = normalizeCurrency(item.getTargetCurrency());
             if (target == null) { continue; }
-            // 手输汇率优先（须大于 0），缺省走服务端汇率源
-            BigDecimal exchangeRate = item.getExchangeRate();
-            if (exchangeRate != null && exchangeRate.compareTo(BigDecimal.ZERO) <= 0) {
-                log.warn("CurrencyColumn: manual rate of [{}] must be positive, skipped", target);
+            List<CurrencyColumn.ConvertItem> group = itemsByTarget.get(target);
+            if (group == null) {
+                group = new ArrayList<CurrencyColumn.ConvertItem>();
+                itemsByTarget.put(target, group);
+            }
+            group.add(item);
+        }
+        List<CurrencyColumn.ConvertItem> items = new ArrayList<CurrencyColumn.ConvertItem>();
+        for (Map.Entry<String, List<CurrencyColumn.ConvertItem>> entry : itemsByTarget.entrySet()) {
+            String target = entry.getKey();
+            List<CurrencyColumn.ConvertItem> group = entry.getValue();
+            // 同币种恒按原值展示（汇率 1，优先级最高，手输也不覆盖）
+            if (target.equals(baseCurrency)) {
+                items.add(buildItem(baseCurrency, target, BigDecimal.ONE,
+                        resolveScale(group), sourceAmount));
                 continue;
             }
-            if (exchangeRate == null && !target.equals(baseCurrency)) {
-                exchangeRate = resolveRate(row, baseCurrency, target);
-                if (exchangeRate == null) {
-                    log.warn("CurrencyColumn: rate [{} -> {}] not found, skipped", baseCurrency, target);
+            // 手输规则匹配：行基准与规则的基准币种相同才采用（无效手输入告警忽略）
+            CurrencyColumn.ConvertItem matched = null;
+            for (CurrencyColumn.ConvertItem item : group) {
+                BigDecimal manualRate = item.getExchangeRate();
+                if (manualRate == null) { continue; }
+                String rateBase = normalizeCurrency(item.getBaseCurrency());
+                if (rateBase == null) {
+                    log.warn("CurrencyColumn: manual rate of [-> {}] has no base currency, ignored", target);
                     continue;
                 }
+                if (manualRate.compareTo(BigDecimal.ZERO) <= 0) {
+                    log.warn("CurrencyColumn: manual rate of [{} -> {}] must be positive, ignored", rateBase, target);
+                    continue;
+                }
+                if (matched == null && rateBase.equals(baseCurrency)) { matched = item; }
             }
-            // 目标币种与基准币种相同：按原值展示（汇率 1，不查汇率源）
-            if (exchangeRate == null) { exchangeRate = BigDecimal.ONE; }
-            Integer amountScale = item.getAmountScale();
-            int scale = amountScale != null && amountScale >= 0 ? amountScale : DEFAULT_AMOUNT_SCALE;
-            BigDecimal targetAmount = sourceAmount.multiply(exchangeRate).setScale(scale, RoundingMode.HALF_UP);
-            CurrencyColumn.TargetAmountItem itemResult = new CurrencyColumn.TargetAmountItem();
-            itemResult.setTargetCurrency(target);
-            itemResult.setExchangeRate(exchangeRate);
-            itemResult.setAmountScale(scale);
-            itemResult.setTargetAmount(targetAmount);
-            items.add(itemResult);
+            if (matched != null) {
+                items.add(buildItem(baseCurrency, target, matched.getExchangeRate(),
+                        resolveScale(Collections.singletonList(matched)), sourceAmount));
+                continue;
+            }
+            // 未命中手输规则：回落服务端汇率源，取不到跳过该币种并告警
+            BigDecimal exchangeRate = resolveRate(row, baseCurrency, target);
+            if (exchangeRate == null || exchangeRate.compareTo(BigDecimal.ZERO) <= 0) {
+                log.warn("CurrencyColumn: rate [{} -> {}] not found, skipped", baseCurrency, target);
+                continue;
+            }
+            items.add(buildItem(baseCurrency, target, exchangeRate, resolveScale(group), sourceAmount));
         }
         if (items.isEmpty()) { return null; }
-        result.setTargetAmountItems(items);
+        result.setConvertItems(items);
         return result;
     }
 
     /**
+     * 组装单项换算结果：目标金额 = 原始金额 × 生效汇率，按小数位四舍五入.
+     */
+    private CurrencyColumn.ConvertItem buildItem(String baseCurrency, String targetCurrency,
+                                                 BigDecimal exchangeRate, int amountScale,
+                                                 BigDecimal sourceAmount) {
+        CurrencyColumn.ConvertItem itemResult = new CurrencyColumn.ConvertItem();
+        itemResult.setBaseCurrency(baseCurrency);
+        itemResult.setTargetCurrency(targetCurrency);
+        itemResult.setExchangeRate(exchangeRate);
+        itemResult.setAmountScale(amountScale);
+        itemResult.setTargetAmount(sourceAmount.multiply(exchangeRate).setScale(amountScale, RoundingMode.HALF_UP));
+        return itemResult;
+    }
+
+    /**
+     * 小数位：取组内首个声明的有效值（&gt;= 0），缺省 2（同一目标币种多项的声明应一致）.
+     */
+    private int resolveScale(List<CurrencyColumn.ConvertItem> group) {
+        for (CurrencyColumn.ConvertItem item : group) {
+            Integer amountScale = item.getAmountScale();
+            if (amountScale != null && amountScale >= 0) { return amountScale; }
+        }
+        return DEFAULT_AMOUNT_SCALE;
+    }
+
+    /**
      * 基准币种解析：优先 {@code baseCurrency} 的直接值；为空时按 {@code baseCurrencyField}
-     * 反射读行内币种（各行币种不同的列表页用），仍为空返回 null（调用方跳过并告警）.
+     * 反射读行内币种，仍为空返回 null（调用方跳过并告警）.
      */
     private String resolveBaseCurrency(Object row, CurrencyColumn config) {
         String direct = normalizeCurrency(config.getBaseCurrency());
@@ -231,7 +277,7 @@ public class DefaultCurrencyColumnProcessor implements CurrencyColumnProcessor {
 
     /**
      * 服务端汇率解析（可覆写）：默认无汇率数据源、恒返回 null（调用方跳过该币种并告警），
-     * 需要服务端汇率的集成方覆写本方法接入汇率源（整体防御，取数失败返回 null 即可）.
+     * 需要服务端汇率的集成方覆写本方法接入汇率源.
      *
      * @param row 当前正在换算的行数据（如需按行创建时间取历史汇率，在此反射读取）
      * @param baseCurrency 基准币种（统一大写）

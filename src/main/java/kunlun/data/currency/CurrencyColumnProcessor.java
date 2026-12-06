@@ -11,13 +11,9 @@ import kunlun.data.currency.model.CurrencyRow;
 import java.util.List;
 
 /**
- * 金额多币种处理器（纯计算，不做自动填充）：按列配置（{@link CurrencyColumn}）逐行换算
- * 金额字段为目标币种，返回各行的换算结果（{@link CurrencyRow} 列表）.
- * <p>与 {@link kunlun.extension.convert.exchangerate.ExRateFiller} 的"填充"定位不同，
- * 本处理器只负责"数据 + 配置 → 结果"，把结果填到哪里由调用方决定
- * （如挂载到 {@code Page.others}，key：{@code currencyRows}）——普通 {@code List} 数据同样可处理。
- * <p>门面见 {@link CurrencyUtil#processCurrencyColumns(List, String, List)}；实现可整体替换，
- * 通用换算管线与汇率源扩展点见默认实现。
+ * 金额多币种处理器（纯计算，不做自动填充）：按列配置
+ * （{@link kunlun.data.currency.model.CurrencyColumn}）逐行换算金额字段为目标币种，
+ * 返回各行的换算结果（{@link kunlun.data.currency.model.CurrencyRow} 列表）.
  *
  * @author Kahle
  * @see kunlun.data.currency.support.DefaultCurrencyColumnProcessor

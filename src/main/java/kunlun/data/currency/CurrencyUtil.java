@@ -17,11 +17,11 @@ import kunlun.util.Assert;
 import java.util.List;
 
 /**
- * 币种工具 —— {@link CurrencyService} 的静态门面，并承载金额多币种换算（{@link CurrencyColumnProcessor}）的门面入口。
- *
+ * 币种工具：{@link CurrencyService} 的静态门面，并承载金额多币种换算
+ * （{@link CurrencyColumnProcessor}）的门面入口.
  * <p>服务可替换：需要稳定符号、补全名称或自定义币种（积分、虚拟币）时，
  * 通过 {@link #setCurrencyService(CurrencyService)} 替换服务；
- * 处理器同理，通过 {@link #setCurrencyColumnProcessor(CurrencyColumnProcessor)} 替换。</p>
+ * 处理器同理，通过 {@link #setCurrencyColumnProcessor(CurrencyColumnProcessor)} 替换.
  *
  * @author Kahle
  */
@@ -30,7 +30,7 @@ public class CurrencyUtil {
     private static volatile CurrencyService currencyService;
     private static volatile CurrencyColumnProcessor currencyColumnProcessor;
 
-    // region ======== get / set service ========
+    // region ======== 币种服务的获取与设置 ========
 
     public static CurrencyService getCurrencyService() {
         if (currencyService != null) { return currencyService; }
@@ -49,10 +49,10 @@ public class CurrencyUtil {
     // endregion
 
 
-    // region ======== service methods ========
+    // region ======== 币种查询（委托） ========
 
     /**
-     * 按字母码查币种定义。
+     * 按字母码查币种定义.
      *
      * @param alphabeticCode 字母码，如 "CNY"、"USD"
      * @return 币种定义；编码为空或不存在时返回 null
@@ -63,7 +63,7 @@ public class CurrencyUtil {
     }
 
     /**
-     * 按数字码查币种定义。
+     * 按数字码查币种定义.
      *
      * @param numericCode 数字码，如 156（CNY）、840（USD）
      * @return 币种定义；数字码不存在时返回 null
@@ -75,7 +75,7 @@ public class CurrencyUtil {
     }
 
     /**
-     * 列出全部可用币种，按字母码升序。
+     * 列出全部可用币种，按字母码升序.
      *
      * @return 币种定义列表，无可用币种时返回空列表
      */
@@ -86,7 +86,7 @@ public class CurrencyUtil {
     // endregion
 
 
-    // region ======== currency column process ========
+    // region ======== 金额多币种处理器的获取与设置、换算（委托） ========
 
     public static CurrencyColumnProcessor getCurrencyColumnProcessor() {
         if (currencyColumnProcessor != null) { return currencyColumnProcessor; }
@@ -109,8 +109,8 @@ public class CurrencyUtil {
     }
 
     /**
-     * 金额多币种换算的门面入口：按列配置（{@link CurrencyColumn}）逐行换算金额
-     * （纯计算，不做填充，结果填到哪里由调用方决定）.
+     * 金额多币种换算的门面入口：按列配置（{@link kunlun.data.currency.model.CurrencyColumn}）
+     * 逐行换算金额（纯计算，不做填充，结果填到哪里由调用方决定）.
      *
      * @param columns 按列配置（可为空，为空时返回空列表）
      * @param rowIdField 行 id 字段名（结果 rowId 的来源，空白按 "id" 处理）
