@@ -5,6 +5,7 @@
 
 package kunlun.data.search;
 
+import kunlun.data.search.model.QueryCondition;
 import kunlun.data.search.model.SortField;
 import kunlun.logging.Logger;
 import kunlun.logging.LoggerFactory;
@@ -20,15 +21,17 @@ import java.util.concurrent.ConcurrentMap;
 import static kunlun.util.Assert.notNull;
 
 /**
- * 排序塑造门面：管理 {@link Sorter} 的注册与路由.<br />
+ * 检索塑造门面：管理 {@link Sorter}（排序）与 {@link Querier}（查询条件）的注册与路由.<br />
  * <p>路由规则：按目标类型匹配唯一支持的实现执行；未传参数时返回 false，没有实现支持该目标时
  * 告警并返回 false，多个实现同时支持时抛 {@link IllegalStateException}.
- * <p>替换实现先 {@link #unregisterSorter(Class)} 注销旧的，再注册新的.
+ * <p>替换实现先 {@link #unregisterSorter(Class)} / {@link #unregisterQuerier(Class)}
+ * 注销旧的，再注册新的.
  *
  * @author Kahle
  */
 public final class SearchUtil {
     private static final Logger log = LoggerFactory.getLogger(SearchUtil.class);
+    private static final ConcurrentMap<Class<? extends Querier>, Querier> QUERIER_MAP = new ConcurrentHashMap<Class<? extends Querier>, Querier>();
     private static final ConcurrentMap<Class<? extends Sorter>, Sorter> SORTER_MAP = new ConcurrentHashMap<Class<? extends Sorter>, Sorter>();
     private static volatile boolean initialized = false;
 
@@ -109,6 +112,83 @@ public final class SearchUtil {
     // endregion
 
 
+    // region ======== Querier 的注册、注销和访问 ========
+
+    /**
+     * 注册查询器（显式指定 key，同 key 重复注册时替换旧实例）.
+     *
+     * @param key 实现类（注册 key）
+     * @param instance 实现实例
+     * @return 被替换的旧实例（该 key 此前未注册时为 null）
+     */
+    public static Querier registerQuerier(Class<? extends Querier> key, Querier instance) {
+        notNull(key, "Parameter \"key\" must not null. ");
+        notNull(instance, "Parameter \"instance\" must not null. ");
+        init();
+        return QUERIER_MAP.put(key, instance);
+    }
+
+    /**
+     * 注册查询器（按实例类型作 key）.
+     *
+     * @param instance 实现实例
+     * @return 被替换的旧实例（该 key 此前未注册时为 null）
+     */
+    public static Querier registerQuerier(Querier instance) {
+        notNull(instance, "Parameter \"instance\" must not null. ");
+        return registerQuerier(instance.getClass(), instance);
+    }
+
+    /**
+     * 注销查询器（先完成 SPI 发现，再从注册表移除）.
+     *
+     * @param implClass 实现类
+     */
+    public static void unregisterQuerier(Class<? extends Querier> implClass) {
+        notNull(implClass, "Parameter \"implClass\" must not null. ");
+        init();
+        QUERIER_MAP.remove(implClass);
+    }
+
+    /**
+     * 取指定查询器实现：已注册则直接返回，否则反射无参构造并登记进注册表.<br />
+     * <p>经本方法取得的实现会参与 {@link #applyConditions} 的路由；
+     * 不想参与路由时请自行持有实例.
+     *
+     * @param implClass 实现类
+     * @return 该实现类的实例（同实现类恒为同一实例）
+     */
+    public static Querier getQuerier(Class<? extends Querier> implClass) {
+        notNull(implClass, "Parameter \"implClass\" must not null. ");
+        Querier querier = QUERIER_MAP.get(implClass);
+        if (querier != null) { return querier; }
+        try {
+            querier = implClass.newInstance();
+        } catch (Exception e) {
+            throw new IllegalStateException("SearchUtil: cannot instantiate querier " + implClass, e);
+        }
+        // 双重检查缓存：进锁后再取一次，仍无则写入并返回
+        synchronized (SearchUtil.class) {
+            Querier prev = QUERIER_MAP.get(implClass);
+            if (prev != null) { return prev; }
+            QUERIER_MAP.put(implClass, querier);
+            return querier;
+        }
+    }
+
+    /**
+     * 取全部已注册的查询器（快照，顺序不作保证）.
+     *
+     * @return 查询器列表（不可变）
+     */
+    public static List<Querier> getQueriers() {
+        init();
+        return Collections.unmodifiableList(new ArrayList<Querier>(QUERIER_MAP.values()));
+    }
+
+    // endregion
+
+
     // region ======== 执行型（路由 + 委托） ========
 
     /**
@@ -156,13 +236,58 @@ public final class SearchUtil {
         return matches.get(0).applySort(target, entityClass, sortFields, options);
     }
 
+    /**
+     * 应用查询条件（无扩展选项的便捷重载）.
+     *
+     * @param target 查询目标对象
+     * @param entityClass 主实体类型
+     * @param conditions 调用方传入的条件参数（可为空）
+     * @return 有任意一项条件实际生效返回 true
+     */
+    public static boolean applyConditions(Object target, Class<?> entityClass, List<QueryCondition> conditions) {
+
+        return applyConditions(target, entityClass, conditions, null);
+    }
+
+    /**
+     * 应用查询条件：按查询目标类型路由到支持的 {@link Querier} 执行.
+     *
+     * @param target 查询目标对象
+     * @param entityClass 主实体类型
+     * @param conditions 调用方传入的条件参数（可为空）
+     * @param options 透传给查询器的扩展选项（可为 null，语义由各实现约定）
+     * @return 有任意一项条件实际生效返回 true
+     */
+    public static boolean applyConditions(Object target, Class<?> entityClass, List<QueryCondition> conditions, Map<String, Object> options) {
+        if (target == null || conditions == null || conditions.isEmpty()) { return false; }
+        init();
+        // 收集全部支持的实现：多于一个即是注册表状态冲突（唯一命中规则下遍历顺序不影响选择）
+        List<Querier> matches = null;
+        for (Querier querier : QUERIER_MAP.values()) {
+            if (!querier.supports(target)) { continue; }
+            if (matches == null) { matches = new ArrayList<Querier>(); }
+            matches.add(querier);
+        }
+        if (matches == null) {
+            log.warn("SearchUtil: no Querier supports target [{}], conditions ignored", target.getClass().getName());
+            return false;
+        }
+        if (matches.size() > 1) {
+            throw new IllegalStateException("SearchUtil: " + matches.size() + " Queriers all support target ["
+                    + target.getClass().getName() + "], only one active querier per target type is allowed; "
+                    + "candidates: " + matches + ". "
+                    + "Unregister the redundant one or resolve explicitly via getQuerier(Class). ");
+        }
+        return matches.get(0).applyConditions(target, entityClass, conditions, options);
+    }
+
     // endregion
 
 
     // region ======== 私有的辅助方法 ========
 
     /**
-     * 经 SPI 发现并注册排序器的全部实现（仅执行一次）.
+     * 经 SPI 发现并注册两族的全部实现（仅执行一次）.
      */
     private static void init() {
         if (initialized) { return; }
@@ -176,6 +301,7 @@ public final class SearchUtil {
             ClassLoader systemLoader = ClassLoader.getSystemClassLoader();
             if (systemLoader != null) { loaders.add(systemLoader); }
             discoverSpi(loaders, Sorter.class, SORTER_MAP);
+            discoverSpi(loaders, Querier.class, QUERIER_MAP);
             initialized = true;
         }
     }
